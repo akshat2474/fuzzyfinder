@@ -18,8 +18,89 @@ public struct CompactRecord: Sendable {
     public var isSystemOrCachePath: Bool { (flags & Self.systemCacheFlag) != 0 }
 }
 
+/// Incremental builder that ingests 64 KB chunks of NUL-delimited `fd -0` output directly into
+/// a flat byte arena, eliminating multi-dozen-MB intermediate `Data` blobs and `Malloc Large` fragmentation.
+public struct CompactIndexArenaBuilder: Sendable {
+    private let rootPrefix: String
+    private let prefixBytes: [UInt8]
+    private var arena: [UInt8] = []
+    private var records: [CompactRecord] = []
+    private var carry: [UInt8] = []
+    private let maxEntries: Int
+
+    public var count: Int { records.count }
+
+    public init(rootPrefix: String, estimatedBytes: Int = 0, maxEntries: Int = Int.max) {
+        self.rootPrefix = rootPrefix
+        self.prefixBytes = Array(rootPrefix.utf8)
+        self.maxEntries = maxEntries
+        if estimatedBytes > 0 {
+            self.arena.reserveCapacity(min(estimatedBytes, 24 * 1024 * 1024))
+            self.records.reserveCapacity(max(64, min(maxEntries, estimatedBytes / 56)))
+        }
+    }
+
+    /// Feeds the next chunk of raw NUL-delimited bytes from `fd -0`.
+    /// Returns `false` once `maxEntries` has been reached so callers can stop early.
+    @discardableResult
+    public mutating func ingest(_ chunk: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard let base = chunk.baseAddress, chunk.count > 0 else { return records.count < maxEntries }
+        let total = chunk.count
+        var start = 0
+
+        for idx in 0..<total where base[idx] == 0 {
+            if !carry.isEmpty {
+                if idx > start {
+                    carry.append(contentsOf: UnsafeBufferPointer(start: base + start, count: idx - start))
+                }
+                flushCarry()
+            } else if idx > start {
+                appendSlice(base: base, start: start, end: idx)
+            }
+            start = idx + 1
+            if records.count >= maxEntries {
+                carry.removeAll(keepingCapacity: false)
+                return false
+            }
+        }
+
+        if start < total && records.count < maxEntries {
+            carry.append(contentsOf: UnsafeBufferPointer(start: base + start, count: total - start))
+        }
+        return records.count < maxEntries
+    }
+
+    public mutating func finish() -> CompactIndexArena {
+        if !carry.isEmpty && records.count < maxEntries {
+            flushCarry()
+        }
+        carry.removeAll(keepingCapacity: false)
+        return CompactIndexArena(rootPrefix: rootPrefix, pathBytes: arena, records: records)
+    }
+
+    private mutating func flushCarry() {
+        carry.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress, !buf.isEmpty else { return }
+            appendSlice(base: base, start: 0, end: buf.count)
+        }
+        carry.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func appendSlice(base: UnsafePointer<UInt8>, start: Int, end: Int) {
+        CompactIndexArena.appendSlice(
+            base: base,
+            start: start,
+            end: end,
+            prefixBytes: prefixBytes,
+            prefixLen: prefixBytes.count,
+            arena: &arena,
+            records: &records
+        )
+    }
+}
+
 /// Flat contiguous byte arena holding all relative paths for a root directory (~65 bytes/entry total,
-/// zero per-file heap allocations). 500,000 files fit in ~32 MB of RAM instead of ~800 MB.
+/// zero per-file heap allocations). 250,000 files fit in ~16 MB of RAM.
 public struct CompactIndexArena: Sendable {
     public let rootPrefix: String
     public let pathBytes: [UInt8]
@@ -42,48 +123,12 @@ public struct CompactIndexArena: Sendable {
         guard !data.isEmpty else {
             return CompactIndexArena(rootPrefix: rootPrefix, pathBytes: [], records: [])
         }
-
-        let prefixBytes = Array(rootPrefix.utf8)
-        let prefixLen = prefixBytes.count
-
-        var arena: [UInt8] = []
-        arena.reserveCapacity(min(data.count, 48 * 1024 * 1024))
-        var records: [CompactRecord] = []
-        records.reserveCapacity(max(64, data.count / 56))
-
+        var builder = CompactIndexArenaBuilder(rootPrefix: rootPrefix, estimatedBytes: data.count)
         data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let totalBytes = rawBuf.count
-            var start = 0
-
-            for idx in 0..<totalBytes where base[idx] == 0 {
-                if idx > start {
-                    appendSlice(
-                        base: base,
-                        start: start,
-                        end: idx,
-                        prefixBytes: prefixBytes,
-                        prefixLen: prefixLen,
-                        arena: &arena,
-                        records: &records
-                    )
-                }
-                start = idx + 1
-            }
-            if start < totalBytes {
-                appendSlice(
-                    base: base,
-                    start: start,
-                    end: totalBytes,
-                    prefixBytes: prefixBytes,
-                    prefixLen: prefixLen,
-                    arena: &arena,
-                    records: &records
-                )
-            }
+            let typed = rawBuf.bindMemory(to: UInt8.self)
+            _ = builder.ingest(typed)
         }
-
-        return CompactIndexArena(rootPrefix: rootPrefix, pathBytes: arena, records: records)
+        return builder.finish()
     }
 
     public func relativePath(at index: Int) -> String {
@@ -125,7 +170,7 @@ public struct CompactIndexArena: Sendable {
         return allowedLower.contains(ext)
     }
 
-    private static func appendSlice(
+    fileprivate static func appendSlice(
         base: UnsafePointer<UInt8>,
         start: Int,
         end: Int,
@@ -218,7 +263,10 @@ public struct CompactIndexArena: Sendable {
         Array(".cache/".utf8),
         Array(".npm/".utf8),
         Array(".conda/".utf8),
-        Array(".zsh_sessions/".utf8)
+        Array(".zsh_sessions/".utf8),
+        Array(".gemini/".utf8),
+        Array(".claude/".utf8),
+        Array(".antigravity/".utf8)
     ]
 
     private static func hasNoisyPrefix(base: UnsafePointer<UInt8>, length: Int) -> Bool {

@@ -110,6 +110,37 @@ public final class FDRunner: Sendable {
         return (raw.stdout, elapsedMs, raw.exitCode, stderrText)
     }
 
+    /// Streams `fd -0` stdout directly into `CompactIndexArenaBuilder` using a fixed 64 KB buffer
+    /// so indexing never allocates a giant intermediate `Data` blob in `Malloc Large`.
+    public func streamArena(
+        query: FDQuery,
+        rootPrefix: String,
+        maxEntries: Int = Int.max,
+        forIndexSeeding: Bool = false
+    ) async throws -> (arena: CompactIndexArena, elapsedMs: Double) {
+        guard let binary = executableURL else {
+            throw FDRunnerError.binaryNotFound
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: query.rootPath, isDirectory: &isDir), isDir.boolValue else {
+            throw FDRunnerError.invalidRootPath(query.rootPath)
+        }
+
+        let args = query.buildFDArguments(forIndexSeeding: forIndexSeeding)
+        let started = CFAbsoluteTimeGetCurrent()
+        let result = try await runStreaming(
+            binary: binary,
+            arguments: args,
+            rootPrefix: rootPrefix,
+            maxEntries: maxEntries
+        )
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - started) * 1000.0
+        if result.exitCode != 0 && result.arena.count == 0 && !result.stderr.isEmpty {
+            throw FDRunnerError.executionFailed(exitCode: result.exitCode, stderr: result.stderr)
+        }
+        return (result.arena, elapsedMs)
+    }
+
     public func execute(query: FDQuery, forIndexSeeding: Bool = false) async throws -> FDRunResult {
         let raw = try await executeRaw(query: query, forIndexSeeding: forIndexSeeding)
         let paths = Self.parseNullDelimitedPaths(raw.stdout)
@@ -148,6 +179,97 @@ public final class FDRunner: Sendable {
         let stdout: Data
         let stderr: Data
         let exitCode: Int32
+    }
+
+    private struct StreamedArenaOutput: Sendable {
+        let arena: CompactIndexArena
+        let stderr: String
+        let exitCode: Int32
+    }
+
+    private func runStreaming(
+        binary: URL,
+        arguments: [String],
+        rootPrefix: String,
+        maxEntries: Int
+    ) async throws -> StreamedArenaOutput {
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        let state = ProcessCancellationBox(process: process)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        try process.run()
+                        let group = DispatchGroup()
+                        let errBox = DataBox()
+
+                        group.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
+                        }
+
+                        var builder = CompactIndexArenaBuilder(rootPrefix: rootPrefix, maxEntries: maxEntries)
+                        let fd = stdoutPipe.fileHandleForReading.fileDescriptor
+                        let hitCap = Self.readPipeIntoBuilder(fd: fd, state: state, builder: &builder)
+
+                        try? stdoutPipe.fileHandleForReading.close()
+                        group.wait()
+                        process.waitUntilExit()
+
+                        if !hitCap && (Task.isCancelled || state.wasCancelled) {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            let arena = builder.finish()
+                            let stderrText = String(data: errBox.data, encoding: .utf8) ?? ""
+                            continuation.resume(returning: StreamedArenaOutput(
+                                arena: arena,
+                                stderr: stderrText,
+                                exitCode: hitCap ? 0 : process.terminationStatus
+                            ))
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
+
+    private static func readPipeIntoBuilder(
+        fd: Int32,
+        state: ProcessCancellationBox,
+        builder: inout CompactIndexArenaBuilder
+    ) -> Bool {
+        let chunkSize = 65_536
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { buffer.deallocate() }
+
+        while !state.wasCancelled {
+            let bytesRead = Darwin.read(fd, buffer, chunkSize)
+            if bytesRead > 0 {
+                let slice = UnsafeBufferPointer(start: buffer, count: bytesRead)
+                if !builder.ingest(slice) {
+                    state.cancel()
+                    return true
+                }
+            } else if bytesRead == 0 || errno != EINTR {
+                return false
+            }
+        }
+        return false
     }
 
     private func runRaw(binary: URL, arguments: [String]) async throws -> RawProcessOutput {

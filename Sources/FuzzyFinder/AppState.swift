@@ -188,6 +188,8 @@ public final class SearchViewModel {
     private var browseCache: [BrowseKey: BrowseSnapshot] = [:]
     private var previewTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var isSurfaceVisible = false
+    private var needsRefreshOnShow = true
 
     private struct BrowseKey: Hashable {
         let path: String
@@ -232,18 +234,56 @@ public final class SearchViewModel {
             if let version = await runner.version() {
                 self.fdVersionText = version
             }
-            await self.fileIndex.setInvalidationHandler { [weak self] invalidatedRoot in
+            _ = await self.fileIndex.addInvalidationHandler { [weak self] invalidatedRoot in
                 Task { @MainActor in
                     guard let self else { return }
                     self.discardBrowseSnapshots(for: invalidatedRoot)
-                    guard self.query.rootPath == invalidatedRoot, !self.isSearching else { return }
-                    self.scheduleSearch(debounceMs: 250)
+                    guard self.query.rootPath == invalidatedRoot else { return }
+                    guard self.isSurfaceVisible else {
+                        self.needsRefreshOnShow = true
+                        return
+                    }
+                    guard !self.isSearching else { return }
+                    self.scheduleSearch(debounceMs: 300)
                 }
             }
-            if self.searchGeneration == 0 {
+            if self.isSurfaceVisible && self.searchGeneration == 0 {
+                self.needsRefreshOnShow = false
                 self.scheduleSearch(debounceMs: 0)
             }
         }
+    }
+
+    /// Gates all background refreshes and index prewarming on whether this view model's window/panel
+    /// is actually on screen so hidden views consume zero CPU, zero FSEvents wakeups, and zero CoreAnimation commits.
+    public func setSurfaceVisible(_ visible: Bool) {
+        guard isSurfaceVisible != visible else { return }
+        isSurfaceVisible = visible
+        if visible {
+            if needsRefreshOnShow || searchGeneration == 0 {
+                needsRefreshOnShow = false
+                scheduleSearch(debounceMs: 0)
+            }
+        } else {
+            searchTask?.cancel()
+            searchTask = nil
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            previewTask?.cancel()
+            previewTask = nil
+            isSearching = false
+        }
+    }
+
+    /// Releases transient browse/preview buffers when hidden in background idle.
+    public func trimTransientMemoryForIdle() {
+        browseCache.removeAll()
+        selectedPreview = nil
+        selectedMetadata = nil
+        guard !isSurfaceVisible else { return }
+        rows.removeAll(keepingCapacity: false)
+        columnPanes.removeAll(keepingCapacity: false)
+        needsRefreshOnShow = true
     }
 
     public var isRecursiveSearchActive: Bool {
@@ -735,7 +775,7 @@ public final class SearchViewModel {
     }
 
     private func prewarmIndexInBackground(for key: IndexKey) {
-        guard FileIndex.shouldAllowInMemoryIndex(for: key.rootPath) else { return }
+        guard isSurfaceVisible, FileIndex.shouldAllowInMemoryIndex(for: key.rootPath) else { return }
         prewarmTask?.cancel()
         prewarmTask = Task.detached(priority: .utility) { [fileIndex] in
             do {

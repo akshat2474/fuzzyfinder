@@ -58,6 +58,7 @@ struct SidebarLocation: Identifiable, Hashable {
 struct BrowserWindowView: View {
     @Bindable var viewModel: SearchViewModel
     @Bindable var settings: AppSettings = AppSettings.shared
+    var onVisibilityChanged: (Bool) -> Void = { _ in }
     @FocusState private var isSearchFieldFocused: Bool
 
     @State private var showRenameSheet = false
@@ -115,6 +116,14 @@ struct BrowserWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: .triggerNewFolder)) { _ in
             newFolderDraft = "Untitled Folder"
             showNewFolderSheet = true
+        }
+        .onAppear {
+            viewModel.setSurfaceVisible(true)
+            onVisibilityChanged(true)
+        }
+        .onDisappear {
+            viewModel.setSurfaceVisible(false)
+            onVisibilityChanged(false)
         }
     }
 

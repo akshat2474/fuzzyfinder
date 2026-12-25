@@ -27,6 +27,7 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
     private let onCheckForUpdates: () -> Void
     private let onShowOnboarding: () -> Void
     private let onQuit: () -> Void
+    private let onVisibilityChanged: (Bool) -> Void
     private var lastShownAt: CFAbsoluteTime = 0
     private var hasInitializedRoot = false
 
@@ -36,7 +37,8 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
         onOpenSettings: @escaping () -> Void = {},
         onCheckForUpdates: @escaping () -> Void = {},
         onShowOnboarding: @escaping () -> Void = {},
-        onQuit: @escaping () -> Void = {}
+        onQuit: @escaping () -> Void = {},
+        onVisibilityChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self.viewModel = SearchViewModel(
             fileIndex: fileIndex,
@@ -48,6 +50,7 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
         self.onCheckForUpdates = onCheckForUpdates
         self.onShowOnboarding = onShowOnboarding
         self.onQuit = onQuit
+        self.onVisibilityChanged = onVisibilityChanged
         super.init()
     }
 
@@ -64,6 +67,8 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
         viewModel.query.includeHidden = settings.defaultIncludeHidden
         viewModel.query.noIgnore = settings.defaultNoIgnore
 
+        onVisibilityChanged(true)
+        viewModel.setSurfaceVisible(true)
         if let rootPath {
             viewModel.navigateTo(path: rootPath, pushHistory: false, clearPattern: initialQuery == nil)
             hasInitializedRoot = true
@@ -93,7 +98,20 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
     }
 
     public func hide() {
+        let wasVisible = panel?.isVisible == true
         panel?.orderOut(nil)
+        viewModel.setSurfaceVisible(false)
+        if wasVisible {
+            onVisibilityChanged(false)
+        }
+    }
+
+    /// Releases the hidden SwiftUI hosting view and row buffers after prolonged idle.
+    public func trimForIdle() {
+        guard panel?.isVisible != true else { return }
+        viewModel.trimTransientMemoryForIdle()
+        panel?.contentView = nil
+        panel = nil
     }
 
     public func windowDidResignKey(_ notification: Notification) {

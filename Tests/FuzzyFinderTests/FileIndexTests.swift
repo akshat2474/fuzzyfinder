@@ -202,4 +202,87 @@ struct FileIndexTests {
         #expect(!FileIndex.shouldAllowInMemoryIndex(for: "/Volumes/ExternalDrive"))
         await index.clearCache()
     }
+
+    @Test("CompactIndexArenaBuilder streams arbitrary chunk boundaries identically to single-shot build and enforces cap")
+    func streamingArenaBuilderParityAndCap() {
+        let rootPrefix = "/Users/test/"
+        let paths = [
+            "/Users/test/Desktop/Report.pdf",
+            "/Users/test/Downloads/FuzzyFinder.dmg",
+            "/Users/test/Projects/App/Main.swift",
+            "/Users/test/.hidden_dir/secret.txt",
+            "/Users/test/Library/Caches/temp.dat"
+        ]
+        var raw = Data()
+        for p in paths {
+            raw.append(contentsOf: p.utf8)
+            raw.append(0)
+        }
+
+        let singleShot = CompactIndexArena.build(fromNullDelimitedData: raw, rootPrefix: rootPrefix)
+        var builder = CompactIndexArenaBuilder(rootPrefix: rootPrefix)
+        // Feed in tiny 7-byte chunks splitting mid-path and mid-NUL
+        var offset = 0
+        raw.withUnsafeBytes { rawBuf in
+            let bytes = rawBuf.bindMemory(to: UInt8.self)
+            while offset < bytes.count {
+                let len = min(7, bytes.count - offset)
+                let slice = UnsafeBufferPointer(start: bytes.baseAddress! + offset, count: len)
+                let ok = builder.ingest(slice)
+                #expect(ok)
+                offset += len
+            }
+        }
+        let streamed = builder.finish()
+
+        #expect(streamed.count == singleShot.count)
+        for i in 0..<singleShot.count {
+            #expect(streamed.relativePath(at: i) == singleShot.relativePath(at: i))
+            #expect(streamed.name(at: i) == singleShot.name(at: i))
+            #expect(streamed.records[i].flags == singleShot.records[i].flags)
+        }
+
+        // Verify maxEntries early stop
+        var capped = CompactIndexArenaBuilder(rootPrefix: rootPrefix, maxEntries: 2)
+        raw.withUnsafeBytes { rawBuf in
+            let keepGoing = capped.ingest(rawBuf.bindMemory(to: UInt8.self))
+            #expect(!keepGoing)
+        }
+        #expect(capped.finish().count == 2)
+    }
+
+    @Test("FileIndex idle suspension stops watchers, trims memory, and resumes seamlessly")
+    func idleSuspensionAndMemoryTrimming() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ff_idle_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "hello".write(to: root.appendingPathComponent("ImportantDeck.key"), atomically: true, encoding: .utf8)
+
+        let index = FileIndex(enableWatcher: true)
+        _ = try await index.ensureIndexed(key: IndexKey(rootPath: root.path))
+        #expect(await index.cachedSnapshotCount() == 1)
+        #expect(await index.activeWatcherCount() == 1)
+
+        // Suspend for idle -> watchers stop immediately (0 kernel wakeups)
+        await index.setIdleSuspended(true)
+        #expect(await index.activeWatcherCount() == 0)
+
+        // Trim for prolonged idle -> cached arenas evicted to 0 bytes
+        await index.trimForIdle()
+        #expect(await index.cachedSnapshotCount() == 0)
+        #expect(await index.totalCachedMemoryBytes() == 0)
+
+        // Resume and search -> works seamlessly
+        await index.setIdleSuspended(false)
+        let resp = try await index.search(query: FDQuery(pattern: "impdeck", rootPath: root.path, mode: .fuzzy))
+        #expect(resp.items.first?.name == "ImportantDeck.key")
+
+        // Verify noisy macOS & agent paths are filtered
+        #expect(FSEventsWatcher.isNoisyPath("/Users/akshat/Library/Application Support/Discord/Cache/data"))
+        #expect(FSEventsWatcher.isNoisyPath("/Users/akshat/.gemini/antigravity/logs/a.log"))
+        #expect(FSEventsWatcher.isNoisyPath("/Users/akshat/project/node_modules/pkg/index.js"))
+        #expect(!FSEventsWatcher.isNoisyPath("/Users/akshat/Desktop/ImportantDeck.key"))
+        await index.clearCache()
+    }
 }

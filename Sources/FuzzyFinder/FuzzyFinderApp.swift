@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import FuzzyFinderCore
 import SwiftUI
 
@@ -9,6 +10,10 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     let hotKeyManager = GlobalHotKeyManager()
     let updater = AppUpdater()
     var openMainWindowHandler: (() -> Void)?
+
+    private var isMainWindowVisible = false
+    private var isQuickPanelVisible = false
+    private var idleTrimTask: Task<Void, Never>?
 
     lazy var settingsWindowController = SettingsWindowController(updater: updater)
 
@@ -28,6 +33,9 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         },
         onQuit: {
             NSApp.terminate(nil)
+        },
+        onVisibilityChanged: { [weak self] visible in
+            self?.setQuickPanelVisible(visible)
         }
     )
 
@@ -75,6 +83,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             }
         }
         presentOnboardingIfNeeded()
+        observeWindowLifecycleNotifications()
+        updateIdlePowerState()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -111,6 +121,8 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
     }
 
     func openMainWindow(at path: String? = nil) {
+        setMainWindowVisible(true)
+        mainViewModel.setSurfaceVisible(true)
         if let path {
             mainViewModel.navigateTo(path: path)
         }
@@ -119,6 +131,48 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
         } else {
             openMainWindowHandler?()
+        }
+    }
+
+    func setMainWindowVisible(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        isMainWindowVisible = visible
+        updateIdlePowerState()
+    }
+
+    func setQuickPanelVisible(_ visible: Bool) {
+        guard isQuickPanelVisible != visible else { return }
+        isQuickPanelVisible = visible
+        updateIdlePowerState()
+    }
+
+    private func updateIdlePowerState() {
+        let anyVisible = isMainWindowVisible || isQuickPanelVisible
+        idleTrimTask?.cancel()
+        idleTrimTask = nil
+
+        if anyVisible {
+            Task { [sharedIndex] in
+                await sharedIndex.setIdleSuspended(false)
+            }
+            return
+        }
+
+        // Immediately stop FSEvents watchers and in-flight seeds for 0% idle CPU & 0 wakeups.
+        Task { [sharedIndex] in
+            await sharedIndex.setIdleSuspended(true)
+        }
+
+        let envSeconds = Double(ProcessInfo.processInfo.environment["FUZZYFINDER_IDLE_TRIM_SECONDS"] ?? "")
+        let trimDelay = max(1.0, envSeconds ?? 60.0)
+        idleTrimTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(trimDelay))
+            guard let self, !Task.isCancelled, !self.isMainWindowVisible, !self.isQuickPanelVisible else { return }
+            await self.sharedIndex.trimForIdle()
+            self.mainViewModel.trimTransientMemoryForIdle()
+            self.quickPanelController.trimForIdle()
+            IconCache.shared.clearTransientCache()
+            malloc_zone_pressure_relief(nil, 0)
         }
     }
 
@@ -159,11 +213,37 @@ final class AppCoordinator: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func observeWindowLifecycleNotifications() {
+        let nc = NotificationCenter.default
+        for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncMainWindowVisibilityFromAppKit()
+                }
+            }
+        }
+        nc.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncMainWindowVisibilityFromAppKit()
+            }
+        }
+    }
+
+    private func syncMainWindowVisibilityFromAppKit() {
+        let hasVisibleMain = NSApp.windows.contains {
+            !($0 is NSPanel) && $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized
+        }
+        mainViewModel.setSurfaceVisible(hasVisibleMain)
+        setMainWindowVisible(hasVisibleMain)
+    }
+
     private func hideMainWindowsForBackgroundLaunch() {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
             for window in NSApp.windows where !(window is NSPanel) {
                 window.orderOut(nil)
             }
+            self?.mainViewModel.setSurfaceVisible(false)
+            self?.setMainWindowVisible(false)
         }
     }
 
@@ -282,7 +362,12 @@ struct FuzzyFinderApp: App {
 
     var body: some Scene {
         WindowGroup("FuzzyFinder", id: "main") {
-            BrowserWindowView(viewModel: coordinator.mainViewModel)
+            BrowserWindowView(
+                viewModel: coordinator.mainViewModel,
+                onVisibilityChanged: { visible in
+                    coordinator.setMainWindowVisible(visible)
+                }
+            )
         }
         .windowToolbarStyle(.unified)
         .commands {

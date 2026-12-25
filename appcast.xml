@@ -6,16 +6,16 @@
     <description>Latest releases of FuzzyFinder for macOS.</description>
     <language>en</language>
     <item>
-      <title>Version 0.2.8</title>
-      <pubDate>Sat, 19 Dec 2026 09:08:45 +0000</pubDate>
-      <sparkle:version>10</sparkle:version>
-      <sparkle:shortVersionString>0.2.8</sparkle:shortVersionString>
+      <title>Version 0.2.9</title>
+      <pubDate>Fri, 25 Dec 2026 17:48:37 +0000</pubDate>
+      <sparkle:version>11</sparkle:version>
+      <sparkle:shortVersionString>0.2.9</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-      <sparkle:releaseNotesLink>https://github.com/akshat2474/fuzzyfinder/releases/tag/v0.2.8</sparkle:releaseNotesLink>
+      <sparkle:releaseNotesLink>https://github.com/akshat2474/fuzzyfinder/releases/tag/v0.2.9</sparkle:releaseNotesLink>
       <enclosure
-        url="https://github.com/akshat2474/fuzzyfinder/releases/download/v0.2.8/FuzzyFinder.dmg"
-        sparkle:edSignature="EAOHxfKgh36Qy+IUnJLIQwRI/T4tgdQaMbbKeJoVIT61ErqDtvkqIrRycy0gRnqBF/UAkl5X7V0uqOn41juuDQ=="
-        length="4234363"
+        url="https://github.com/akshat2474/fuzzyfinder/releases/download/v0.2.9/FuzzyFinder.dmg"
+        sparkle:edSignature="0OOlegBVsx1rsXM3d2zaavQD82soJh30gBT5kddJxzZ5Ql4zGW/C5OyOmatNWMZF5CJ9LAxYxVy0dE9EZmlrDg=="
+        length="4263554"
         type="application/octet-stream" />
     </item>
   </channel>

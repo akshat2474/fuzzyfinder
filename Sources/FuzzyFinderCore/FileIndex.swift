@@ -52,17 +52,21 @@ public struct IndexStats: Sendable, Equatable {
 /// watching `~` never triggers constant re-indexing storms.
 public final class FSEventsWatcher: @unchecked Sendable {
     private static let ignoredSubstrings = [
-        "/Library/Caches/",
-        "/Library/Logs/",
-        "/Library/Saved Application State/",
-        "/Library/HTTPStorages/",
-        "/Library/WebKit/",
-        "/Library/Application Support/Google/",
-        "/Library/Application Support/CrashReporter/",
+        "/Library/",
         "/.zsh_sessions/",
         "/.Trash/",
         "/.git/objects/",
-        "/.DS_Store"
+        "/.DS_Store",
+        "/.gemini/",
+        "/.claude/",
+        "/.antigravity/",
+        "/.cache/",
+        "/.local/",
+        "/node_modules/",
+        "/.build/",
+        "/DerivedData/",
+        "/.gradle/",
+        "/__pycache__/"
     ]
 
     private let queue = DispatchQueue(label: "com.akshat2474.fuzzyfinder.fsevents", qos: .utility)
@@ -73,7 +77,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
     public init(
         rootPath: String,
-        debounceSeconds: TimeInterval = 0.25,
+        debounceSeconds: TimeInterval = 0.35,
         onChange: @escaping @Sendable () -> Void
     ) {
         self.debounceSeconds = debounceSeconds
@@ -116,11 +120,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             copyDescription: nil
         )
 
-        let flags = FSEventStreamCreateFlags(
-            kFSEventStreamCreateFlagUseCFTypes |
-            kFSEventStreamCreateFlagFileEvents |
-            kFSEventStreamCreateFlagNoDefer
-        )
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes)
 
         guard let created = FSEventStreamCreate(
             kCFAllocatorDefault,
@@ -128,7 +128,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             &context,
             pathsToWatch,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.15,
+            0.35,
             flags
         ) else {
             return
@@ -169,30 +169,37 @@ public actor FileIndex {
     }
 
     public static let maxCachedSnapshots = 2
-    public static let maxEntriesPerSnapshot = 600_000
-    public static let maxTotalCachedEntries = 650_000
+    public static let maxEntriesPerSnapshot = 250_000
+    public static let maxTotalCachedEntries = 300_000
 
     private static let defaultHomeFuzzyExcludes = [
-        "Library/Caches",
-        "Library/Android",
-        "Library/Developer",
-        "Library/Containers",
-        "Library/Group Containers",
-        "Library/Logs",
-        "Library/WebKit",
+        "Library",
         ".git",
         ".conda",
         ".zsh_sessions",
         ".npm",
-        ".Trash"
+        ".Trash",
+        ".cache",
+        ".gemini",
+        ".claude",
+        ".antigravity",
+        ".local",
+        ".cargo",
+        ".rustup",
+        ".gradle",
+        ".m2",
+        ".venv",
+        "DerivedData",
+        "node_modules"
     ]
 
     private let runner: FDRunner
     private let enableWatcher: Bool
+    private var isIdleSuspended = false
     private var snapshots: [IndexKey: CachedSnapshot] = [:]
     private var inFlightSeeds: [IndexKey: Task<CachedSnapshot, Error>] = [:]
     private var watchers: [String: FSEventsWatcher] = [:]
-    private var onIndexInvalidated: (@Sendable (String) -> Void)?
+    private var invalidationHandlers: [UUID: @Sendable (String) -> Void] = [:]
 
     public init(runner: FDRunner = FDRunner(), enableWatcher: Bool = true) {
         self.runner = runner
@@ -200,7 +207,50 @@ public actor FileIndex {
     }
 
     public func setInvalidationHandler(_ handler: (@Sendable (String) -> Void)?) {
-        self.onIndexInvalidated = handler
+        invalidationHandlers.removeAll()
+        if let handler {
+            invalidationHandlers[UUID()] = handler
+        }
+    }
+
+    @discardableResult
+    public func addInvalidationHandler(_ handler: @escaping @Sendable (String) -> Void) -> UUID {
+        let id = UUID()
+        invalidationHandlers[id] = handler
+        return id
+    }
+
+    public func removeInvalidationHandler(_ id: UUID) {
+        invalidationHandlers.removeValue(forKey: id)
+    }
+
+    public func activeWatcherCount() -> Int {
+        watchers.count
+    }
+
+    /// Suspends all FSEvents watchers and cancels in-flight background seeds while all UI surfaces
+    /// are hidden so FuzzyFinder uses 0% CPU and 0 idle wakeups in the background.
+    public func setIdleSuspended(_ suspended: Bool) {
+        isIdleSuspended = suspended
+        if suspended {
+            for task in inFlightSeeds.values {
+                task.cancel()
+            }
+            inFlightSeeds.removeAll()
+            for watcher in watchers.values {
+                watcher.stop()
+            }
+            watchers.removeAll()
+            for key in snapshots.keys {
+                snapshots[key]?.isDirty = true
+            }
+        }
+    }
+
+    /// Releases cached in-memory arenas after prolonged background idle so physical RAM stays minimal.
+    public func trimForIdle() {
+        setIdleSuspended(true)
+        snapshots.removeAll()
     }
 
     public func stats(for key: IndexKey) -> IndexStats? {
@@ -231,13 +281,11 @@ public actor FileIndex {
         let normalized = IndexKey.normalizeRoot(rootPath)
         for key in snapshots.keys where key.rootPath == normalized {
             snapshots[key]?.isDirty = true
-            let entryCount = snapshots[key]?.stats.entryCount ?? 0
-            let age = Date().timeIntervalSince(snapshots[key]?.stats.lastUpdated ?? .distantPast)
-            if entryCount < 50_000 || age >= 20.0 {
-                startBackgroundSeed(key: key)
-            }
         }
-        onIndexInvalidated?(normalized)
+        guard !isIdleSuspended else { return }
+        for handler in invalidationHandlers.values {
+            handler(normalized)
+        }
     }
 
     public func invalidateAll() {
@@ -322,12 +370,16 @@ public actor FileIndex {
                 excludes: seedExcludes,
                 maxResults: Self.maxEntriesPerSnapshot
             )
-            let started = CFAbsoluteTimeGetCurrent()
-            let raw = try await localRunner.executeRaw(query: seedQuery, forIndexSeeding: true)
+            let streamed = try await localRunner.streamArena(
+                query: seedQuery,
+                rootPrefix: prefix,
+                maxEntries: Self.maxEntriesPerSnapshot,
+                forIndexSeeding: true
+            )
             try Task.checkCancellation()
 
-            let arena = CompactIndexArena.build(fromNullDelimitedData: raw.stdout, rootPrefix: prefix)
-            let elapsedMs = (CFAbsoluteTimeGetCurrent() - started) * 1000.0
+            let arena = streamed.arena
+            let elapsedMs = streamed.elapsedMs
             let now = Date()
             let stats = IndexStats(
                 rootPath: key.rootPath,
@@ -395,10 +447,13 @@ public actor FileIndex {
 
         if let existing = snapshots[key] {
             snapshots[key]?.lastAccessed = Date()
-            if existing.isDirty {
-                let age = Date().timeIntervalSince(existing.stats.lastUpdated)
-                if existing.stats.entryCount < 50_000 || age >= 20.0 {
-                    startBackgroundSeed(key: key)
+            if !isIdleSuspended {
+                ensureWatcher(for: key.rootPath)
+                if existing.isDirty {
+                    let age = Date().timeIntervalSince(existing.stats.lastUpdated)
+                    if existing.stats.entryCount < 50_000 || age >= 20.0 {
+                        startBackgroundSeed(key: key)
+                    }
                 }
             }
             return try runFuzzyOverArena(existing.arena, query: query, tokens: tokens, limit: limit, command: command)
@@ -463,10 +518,15 @@ public actor FileIndex {
         liveQuery.excludes = effectiveFuzzyExcludes(for: query.indexKey)
         liveQuery.maxResults = 2_000
 
-        let raw = try await runner.executeRaw(query: liveQuery, forIndexSeeding: false)
+        let streamed = try await runner.streamArena(
+            query: liveQuery,
+            rootPrefix: rootPrefix(for: query.rootPath),
+            maxEntries: 2_000,
+            forIndexSeeding: false
+        )
         try Task.checkCancellation()
 
-        let arena = CompactIndexArena.build(fromNullDelimitedData: raw.stdout, rootPrefix: rootPrefix(for: query.rootPath))
+        let arena = streamed.arena
         let ranked = try rankArena(arena: arena, query: query, tokens: tokens, extSet: Set(query.normalizedExtensions), limit: limit)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - started) * 1000.0
         return SearchResponse(
@@ -491,10 +551,15 @@ public actor FileIndex {
         command: String
     ) async throws -> SearchResponse {
         let started = CFAbsoluteTimeGetCurrent()
-        let raw = try await runner.executeRaw(query: query, forIndexSeeding: false)
+        let streamed = try await runner.streamArena(
+            query: query,
+            rootPrefix: rootPrefix(for: query.rootPath),
+            maxEntries: Self.maxEntriesPerSnapshot,
+            forIndexSeeding: false
+        )
         try Task.checkCancellation()
 
-        let arena = CompactIndexArena.build(fromNullDelimitedData: raw.stdout, rootPrefix: rootPrefix(for: query.rootPath))
+        let arena = streamed.arena
         if query.mode == .fuzzy && !query.pattern.trimmingCharacters(in: .whitespaces).isEmpty {
             let tokens = FuzzyMatcher.tokenize(query.pattern)
             let ranked = try rankArena(arena: arena, query: query, tokens: tokens, extSet: [], limit: limit)
@@ -715,7 +780,7 @@ public actor FileIndex {
     }
 
     private func ensureWatcher(for rootPath: String) {
-        guard enableWatcher else { return }
+        guard enableWatcher, !isIdleSuspended else { return }
         guard watchers[rootPath] == nil else { return }
         watchers[rootPath] = FSEventsWatcher(rootPath: rootPath) { [weak self] in
             guard let self else { return }

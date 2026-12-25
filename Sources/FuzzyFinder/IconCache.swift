@@ -47,6 +47,10 @@ public final class IconCache {
         return resolved
     }
 
+    public func clearTransientCache() {
+        cache.removeAllObjects()
+    }
+
     private func cacheKey(forPath path: String, isDirectory: Bool, isAppBundle: Bool) -> String {
         if isAppBundle || specialFolderPaths.contains(path) || path.hasPrefix("/Volumes/") {
             return "path:\(path)"
