@@ -124,18 +124,18 @@ public final class QuickPanelController: NSObject, NSWindowDelegate {
 
         let newPanel = FloatingSearchPanel(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 480),
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            // Borderless: a hidden titlebar still reserves a 28pt safe area, which showed as an empty strip above the panel.
+            styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
         )
-        newPanel.titleVisibility = .hidden
-        newPanel.titlebarAppearsTransparent = true
         newPanel.isFloatingPanel = true
         newPanel.hidesOnDeactivate = false
         newPanel.becomesKeyOnlyIfNeeded = false
         newPanel.level = .floating
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         newPanel.isMovableByWindowBackground = true
+        newPanel.isOpaque = false
         newPanel.backgroundColor = .clear
         newPanel.hasShadow = true
         newPanel.delegate = self
